@@ -7,17 +7,22 @@ import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import {
   buildResultPayload,
+  assertVerificationMatchesLine,
   calculateLinePrize,
   calculatePrimitivaLinePrize,
   dateKeyToUtc,
+  isPersistablePrizeCents,
   normalizeApiResult,
   normalizeVerification,
   previousWeekDrawDates,
+  resolveLineElMillionCode,
   scheduledDrawDate,
-  sumLinePrizes
+  sumLinePrizes,
+  validateTicketLines,
 } from './weekly-prizes-lib.mjs';
 import { fallbackPrizePhrase, generatePrizePhrases } from './prize-phrases.mjs';
 import { buildPrizeEmailPreview } from './prize-email-format.mjs';
+import { calculateEuromillonesLinePrize, EL_MILLON_PRIZE_CENTS, fetchOfficialResult, fetchResultWithFallback } from './official-results.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = resolve(process.cwd());
@@ -30,7 +35,7 @@ const readOnlyMode = args.readOnly === true;
 loadLocalEnvFiles(resolve(root, '.env.local'));
 loadLocalEnvFiles(resolve(root, '.env'));
 
-const required = ['DATABASE_URL', 'LOTERIAS_API_KEY'];
+const required = ['DATABASE_URL'];
 if (!readOnlyMode) required.push('DB_SYNC_TOKEN', 'REMOTE_SYNC_BASE_URL');
 if (!readOnlyMode && !process.env.RESULTS_SMTP_PASSWORD && !process.env.RESULTS_IMAP_PASSWORD) {
   required.push('RESULTS_SMTP_PASSWORD or RESULTS_IMAP_PASSWORD');
@@ -97,9 +102,8 @@ try {
   await prisma.$disconnect();
 }
 
-async function prepareDrawReport(draw, targetGroup = null) {
-  const resultPayload = await apiRequest(`/results/${draw.game === 'PRIMITIVA' ? 'primitiva' : 'euromillones'}/date/${draw.date}`);
-  const result = normalizeApiResult(resultPayload, draw.game, draw.date);
+async function prepareDrawReport(draw, targetGroup = null, useOfficialSource = false) {
+  const result = useOfficialSource ? await fetchOfficialResult(draw) : await getDrawResult(draw);
   const drawDate = dateKeyToUtc(draw.date);
   const tickets = await prisma.ticket.findMany({
     where: {
@@ -117,34 +121,79 @@ async function prepareDrawReport(draw, targetGroup = null) {
 
   const rows = [];
   for (const ticket of tickets) {
+    const validatedTicketLines = validateTicketLines(draw.game, ticket.lines);
+    const lineCodes = ticket.lines.map((ticketLine) => ticketLine.elMillionCode);
     const lines = [];
-    for (const line of ticket.lines) {
-      const numbers = line.numbers.filter((item) => item.kind === 'MAIN').map((item) => item.value);
-      const verification = draw.game === 'EUROMILLONES'
-        ? normalizeVerification(await apiRequest(`/results/euromillones/check?${new URLSearchParams({ numbers: numbers.join(','), extraNumbers: line.numbers.filter((item) => item.kind === 'STAR').map((item) => item.value).join(','), ...(result.drawId ? { drawId: result.drawId } : {}) }).toString()}`))
+    for (const [linePosition, line] of ticket.lines.entries()) {
+      const { numbers, stars } = validatedTicketLines[linePosition];
+      const elMillionCode = draw.game === 'EUROMILLONES'
+        ? resolveLineElMillionCode({
+          lineCode: line.elMillionCode,
+          ticketCode: ticket.elMillionCode,
+          lineCodes,
+          linePosition
+        })
         : null;
+      let verification = null;
+      let officialVerification = null;
+      let elMillionMatch = false;
+      if (draw.game === 'EUROMILLONES') {
+        elMillionMatch = Boolean(elMillionCode && result.elMillionCode && elMillionCode === result.elMillionCode);
+        if (result.source === 'SELAE_OFICIAL') {
+          officialVerification = calculateEuromillonesLinePrize({ result, numbers, stars, elMillionCode });
+        } else {
+          try {
+            const expectedVerification = calculateEuromillonesLinePrize({ result, numbers, stars });
+            verification = assertVerificationMatchesLine({
+              verification: normalizeVerification(await apiRequest(`/results/euromillones/check?${new URLSearchParams({ numbers: numbers.join(','), extraNumbers: stars.join(','), ...(result.drawId ? { drawId: result.drawId } : {}) }).toString()}`)),
+              numbers,
+              stars,
+              result,
+              expectedPrizeCents: expectedVerification.prizeCents
+            });
+          } catch (error) {
+            console.warn(`Falló la comprobación de Euromillones en loteriasAPI; se repetirá el sorteo con SELAE: ${error instanceof Error ? error.message : String(error)}`);
+            return prepareDrawReport(draw, targetGroup, true);
+          }
+        }
+      }
       const primitivaPrize = draw.game === 'PRIMITIVA'
         ? calculatePrimitivaLinePrize({ result, line, numbers })
         : null;
-      const prizeCents = draw.game === 'PRIMITIVA' ? primitivaPrize?.prizeCents ?? null : calculateLinePrize({ verification, result, game: draw.game, line });
+      const basePrizeCents = draw.game === 'PRIMITIVA'
+        ? primitivaPrize?.prizeCents ?? null
+        : officialVerification?.prizeCents ?? (verification ? calculateLinePrize({ verification, result, game: draw.game, line }) : null);
+      const prizeCents = basePrizeCents === null
+        ? null
+        : basePrizeCents + (elMillionMatch && !officialVerification ? EL_MILLON_PRIZE_CENTS : 0);
       if (prizeCents === null) {
+        if (result.source !== 'SELAE_OFICIAL') {
+          console.warn('loteriasAPI no devolvió un importe completo; se repetirá el sorteo con SELAE.');
+          return prepareDrawReport(draw, targetGroup, true);
+        }
         throw new Error(`Importe no determinable para ${draw.game} ${draw.date}, ticket ${ticket.id}, línea ${line.lineIndex}.`);
+      }
+      if (!isPersistablePrizeCents(prizeCents)) {
+        throw new Error(`Importe fuera del rango de base de datos para ${draw.game} ${draw.date}, ticket ${ticket.id}, línea ${line.lineIndex}.`);
       }
       lines.push({
         lineId: line.id,
         lineIndex: line.lineIndex,
         numbers,
         prizeCents,
-        category: primitivaPrize?.category ?? verification?.category,
-        matchesMain: primitivaPrize?.matchesMain ?? verification?.matchesMain,
-        matchesExtra: verification?.matchesExtra,
-        matchedNumbers: verification?.matchedNumbers ?? numbers.filter((number) => result.numbers.includes(number)),
-        matchedExtraNumbers: verification?.matchedExtraNumbers ?? [],
-        elMillionMatch: draw.game === 'EUROMILLONES' && Boolean(line.elMillionCode && result.elMillionCode && line.elMillionCode === result.elMillionCode),
+        category: primitivaPrize?.category ?? officialVerification?.category ?? verification?.category,
+        matchesMain: primitivaPrize?.matchesMain ?? officialVerification?.matchesMain ?? verification?.matchesMain,
+        matchesExtra: officialVerification?.matchesExtra ?? verification?.matchesExtra,
+        matchedNumbers: officialVerification?.matchedNumbers ?? verification?.matchedNumbers ?? numbers.filter((number) => result.numbers.includes(number)),
+        matchedExtraNumbers: officialVerification?.matchedExtraNumbers ?? verification?.matchedExtraNumbers ?? [],
+        elMillionMatch: officialVerification?.elMillionMatch ?? elMillionMatch,
         reintegroMatch: primitivaPrize?.reintegroMatch ?? false
       });
     }
     const prizeCents = sumLinePrizes(lines);
+    if (!isPersistablePrizeCents(prizeCents)) {
+      throw new Error(`Importe total del boleto fuera del rango de base de datos para ${draw.game} ${draw.date}, ticket ${ticket.id}.`);
+    }
     rows.push({
       ticketId: ticket.id,
       groupId: ticket.groupId,
@@ -167,6 +216,20 @@ async function prepareDrawReport(draw, targetGroup = null) {
         rows: rows.filter((row) => row.groupId === group.id)
       }))
   };
+}
+
+async function getDrawResult(draw) {
+  const fetchPrimary = process.env.LOTERIAS_API_KEY
+    ? async () => {
+      const path = `/results/${draw.game === 'PRIMITIVA' ? 'primitiva' : 'euromillones'}/date/${draw.date}`;
+      return { ...normalizeApiResult(await apiRequest(path), draw.game, draw.date), source: 'LOTERIASAPI' };
+    }
+    : null;
+  const result = await fetchResultWithFallback({ draw, fetchPrimary });
+  if (result.source === 'SELAE_OFICIAL') {
+    console.warn(`Resultado y premios obtenidos de SELAE (web oficial): ${draw.game} ${draw.date}.`);
+  }
+  return result;
 }
 
 async function resolveTargetGroup() {
@@ -285,7 +348,7 @@ async function persistDrawReport(tx, report) {
         matchesStars: row.lines[0]?.matchesExtra ?? 0,
         elMillionMatch: row.lines.some((line) => line.elMillionMatch),
         prizeCents: row.prizeCents,
-        prizeSource: 'LOTERIASAPI',
+        prizeSource: report.result.source ?? 'LOTERIASAPI',
         lineResults,
         checkedAt: new Date()
       },
@@ -299,7 +362,7 @@ async function persistDrawReport(tx, report) {
         matchesStars: row.lines[0]?.matchesExtra ?? 0,
         elMillionMatch: row.lines.some((line) => line.elMillionMatch),
         prizeCents: row.prizeCents,
-        prizeSource: 'LOTERIASAPI',
+        prizeSource: report.result.source ?? 'LOTERIASAPI',
         lineResults,
         checkedAt: new Date()
       }
@@ -308,8 +371,8 @@ async function persistDrawReport(tx, report) {
     if (row.group.balanceTrackingEnabled !== false && row.prizeCents > 0) {
       await tx.groupMovement.upsert({
         where: { relatedCheckId_type: { relatedCheckId: check.id, type: 'PRIZE' } },
-        update: { amountCents: row.prizeCents, occurredAt: new Date(), note: `Premio loteriasAPI ${report.draw.game} ${report.draw.date}` },
-        create: { groupId: row.groupId, type: 'PRIZE', amountCents: row.prizeCents, occurredAt: new Date(), note: `Premio loteriasAPI ${report.draw.game} ${report.draw.date}`, relatedTicketId: row.ticketId, relatedCheckId: check.id }
+        update: { amountCents: row.prizeCents, occurredAt: new Date(), note: `Premio ${report.result.source ?? 'LOTERIASAPI'} ${report.draw.game} ${report.draw.date}` },
+        create: { groupId: row.groupId, type: 'PRIZE', amountCents: row.prizeCents, occurredAt: new Date(), note: `Premio ${report.result.source ?? 'LOTERIASAPI'} ${report.draw.game} ${report.draw.date}`, relatedTicketId: row.ticketId, relatedCheckId: check.id }
       });
     } else if (row.group.balanceTrackingEnabled !== false) {
       await tx.groupMovement.deleteMany({ where: { relatedCheckId: check.id, type: 'PRIZE' } });
@@ -348,6 +411,7 @@ async function sendGroupReports(report) {
       `INFORME DE PREMIOS — ${report.draw.game === 'PRIMITIVA' ? 'LA PRIMITIVA' : 'EUROMILLONES'}`,
       `Sorteo: ${report.draw.date}`,
       `Grupo: ${group.name}`,
+      ...(report.result.source === 'SELAE_OFICIAL' ? ['Fuente de comprobación: SELAE (web oficial)'] : []),
       '',
       ...group.rows.flatMap((row) => [
         `Boleto ${row.ticketId}: ${(row.prizeCents / 100).toFixed(2)} € (${row.lines.map((line) => `línea ${line.lineIndex}: ${(line.prizeCents / 100).toFixed(2)} €`).join(', ')})`,
@@ -387,9 +451,10 @@ function buildHtmlPrizeReport(report, group, balance, phraseByTicket = new Map()
     balanceCents: balance === null ? null : Math.round(balance * 100)
   });
   const resultNumbers = report.result.numbers.map((number) => `<span style="display:inline-block;margin:2px 4px 2px 0;padding:5px 9px;border-radius:999px;background:#e0e7ff;color:#3730a3;font-weight:700;">${escapeHtml(number)}</span>`).join('');
-  const resultDetails = report.draw.game === 'EUROMILLONES'
+  const resultDetails = (report.draw.game === 'EUROMILLONES'
     ? `<strong>Estrellas:</strong> ${escapeHtml(report.result.stars.join(', ') || 'no indicadas')} · <strong>El Millón:</strong> ${escapeHtml(report.result.elMillionCode ?? 'no indicado')}`
-    : `<strong>Complementario:</strong> ${escapeHtml(report.result.complementario ?? 'no indicado')} · <strong>Reintegro:</strong> ${escapeHtml(report.result.reintegro ?? 'no indicado')}`;
+    : `<strong>Complementario:</strong> ${escapeHtml(report.result.complementario ?? 'no indicado')} · <strong>Reintegro:</strong> ${escapeHtml(report.result.reintegro ?? 'no indicado')}`)
+    + (report.result.source === 'SELAE_OFICIAL' ? '<br><strong>Fuente de comprobación:</strong> SELAE (web oficial)' : '');
   const ticketSections = group.rows.map((row, ticketIndex) => {
     const lines = row.lines.map((line) => {
       const numbers = line.numbers.map((number) => `<span style="display:inline-block;margin:2px 4px 2px 0;padding:4px 8px;border-radius:999px;background:${line.matchedNumbers.includes(number) ? '#dcfce7' : '#f1f5f9'};color:${line.matchedNumbers.includes(number) ? '#166534' : '#475569'};font-weight:700;">${escapeHtml(number)}</span>`).join('');
