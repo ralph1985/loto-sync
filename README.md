@@ -151,7 +151,7 @@ Configuración adicional en `.env.local`:
 - `RESULTS_IMAP_FILTERS_JSON` permite configurar varios filtros de forma extensible. Cada filtro contiene `id`, `game`, `from`, `subjectIncludes` y `weekdays`. Si no se define, se crean filtros compatibles para Primitiva y Euromillón; el filtro de Euromillón usa por defecto `Resultados y escrutinio de Euromillones`.
 - `RESULTS_CODEX_BIN`, `RESULTS_SMTP_HOST`, `RESULTS_SMTP_PORT`, `RESULTS_SMTP_SECURE`, `RESULTS_SMTP_USER`, `RESULTS_SMTP_PASSWORD` (opcional si reutiliza `RESULTS_IMAP_PASSWORD`) y `RESULTS_REPORT_FROM`.
 - `RESULTS_RETENTION_DAYS` (por defecto, `90`).
-- `LOTERIAS_API_KEY` para el worker dominical de cálculo automático de premios. La clave debe existir solo en `.env.local`.
+- `LOTERIAS_API_KEY` (opcional) para loteriasAPI, proveedor primario del worker de premios. Si falta o falla, el worker intenta obtener resultado y tabla de premios de la web oficial de SELAE.
 
 Las contraseñas IMAP/SMTP solo deben estar en `.env.local`. Los destinatarios se gestionan por grupo mediante la API de destinatarios de correo. El proceso ejecuta `npm run backup:db` antes y después de cualquier escritura remota. Si falla una fase, conserva el correo sin marcarlo como procesado para reintentarlo.
 
@@ -165,7 +165,7 @@ npm run results:process
 npm run results:inspect -- --file ./resultado.eml
 ```
 
-El cálculo automático se ejecuta al día siguiente de cada sorteo (`Europe/Madrid`): La Primitiva se procesa normalmente a las 14:00 los martes, jueves y sábados, y Euromillones únicamente el viernes se procesa el sábado a las 14:00. El procesamiento dominical de La Primitiva se ejecuta a las 12:30, antes del cierre del informe semanal. Cada sorteo tiene su propia ejecución, backup, actualización, correo y estado idempotente. Si falla un sorteo, los demás días continúan con normalidad y ese sorteo se puede reintentar de forma independiente. Requiere `LOTERIAS_API_KEY`. Para instalar el cron en el equipo local:
+El cálculo automático se ejecuta al día siguiente de cada sorteo (`Europe/Madrid`): La Primitiva se procesa normalmente a las 14:00 los martes, jueves y sábados, y Euromillones únicamente el viernes se procesa el sábado a las 14:00. El procesamiento dominical de La Primitiva se ejecuta a las 12:30, antes del cierre del informe semanal. Cada sorteo tiene su propia ejecución, backup, actualización, correo y estado idempotente. Si falla un sorteo, los demás días continúan con normalidad y ese sorteo se puede reintentar de forma independiente. `LOTERIAS_API_KEY` es opcional: si no está configurada o loteriasAPI falla, el worker prueba el servicio oficial SELAE. Para instalar el cron en el equipo local:
 
 ```bash
 bash scripts/install-weekly-prizes-cron.sh
@@ -177,7 +177,7 @@ También puede ejecutarse manualmente:
 npm run weekly-prizes:process -- --scheduled --game PRIMITIVA
 ```
 
-Si loteriasAPI no devuelve un resultado o importe completo, el worker no modifica la base de datos y termina con error para permitir un reintento posterior.
+Si loteriasAPI falla o devuelve datos incompletos, el worker consulta el servicio JSON de SELAE usado por su web oficial (`/servicios/fechav3`) y calcula los premios localmente con el escrutinio por categorías, incluido el código e importe de El Millón. Los códigos legados guardados en el boleto siguen aplicándose a la primera línea si no hay códigos por línea; cualquier código que se vaya a usar debe ser válido. Guarda `SELAE_OFICIAL` como fuente en los controles y movimientos. Si SELAE tampoco está disponible, la fecha no coincide o falta algún dato necesario para calcular una línea, el worker no modifica la base de datos ni envía informes de premios; termina con error y activa el aviso operativo.
 
 El informe dominical de las 15:00 cubre desde el domingo anterior a las 14:00 hasta el domingo de envío a las 14:00. Envía una radiografía por grupo con bote habilitado: saldo inicial y final, entradas, salidas, aportaciones, gastos de boletos y premios. Cada premio incluye, cuando están disponibles, la línea, categoría y aciertos que lo justifican; cada gasto se vincula al juego, fecha del sorteo, boleto y nota registrada. Una compra posterior a las 14:00 queda para el informe siguiente, aunque su sorteo sea el mismo día.
 
