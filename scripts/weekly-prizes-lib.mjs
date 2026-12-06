@@ -88,6 +88,8 @@ export const unwrapData = (payload) => {
   return Array.isArray(root.data) ? asObject(root.data[0]) : asObject(root.data ?? root);
 };
 
+const isOrdinaryReintegroCategory = (category) => /reint/i.test(category) && !/especial/i.test(category);
+
 export const hasCompletePrizeTable = (game, prizes) => {
   if (!Array.isArray(prizes) || prizes.length === 0) return false;
   const categories = prizes.map((prize) => String(prize?.categoryName ?? ''));
@@ -98,10 +100,10 @@ export const hasCompletePrizeTable = (game, prizes) => {
       /2ª.*(?:5|cinco)/i,
       /3ª.*(?:5|cinco)/i,
       /4ª.*(?:4|cuatro)/i,
-      /5ª.*(?:3|tres)/i,
-      /reint/i
+      /5ª.*(?:3|tres)/i
     ];
-    return requiredPatterns.every((pattern) => categories.some((category) => pattern.test(category)));
+    return requiredPatterns.every((pattern) => categories.some((category) => pattern.test(category)))
+      && categories.some(isOrdinaryReintegroCategory);
   }
   if (game !== 'EUROMILLONES') return false;
   const available = new Set();
@@ -275,7 +277,7 @@ export const calculateLinePrize = ({ verification, result, game, line }) => {
 
   // Some API responses expose the reintegro category only in the result table.
   if (game === 'PRIMITIVA' && line.reintegro !== null && line.reintegro === result.reintegro) {
-    const reintegroPrize = result.prizes.find((prize) => /reint(?:egro)?\.?/i.test(String(prize.categoryName ?? '')));
+    const reintegroPrize = result.prizes.find((prize) => isOrdinaryReintegroCategory(String(prize.categoryName ?? '')));
     const amount = amountToCents(reintegroPrize?.prizeAmount ?? reintegroPrize?.amount);
     if (amount !== null) return amount;
   }
@@ -293,7 +295,7 @@ const findPrizeAmount = (prizes, matcher) => {
 
 export const calculatePrimitivaLinePrize = ({ result, line, numbers }) => {
   const matchesMain = numbers.filter((number) => result.numbers.includes(number)).length;
-  const complementMatch = line.complement !== null && line.complement !== undefined && line.complement === result.complementario;
+  const complementMatch = numbers.includes(result.complementario);
   const reintegroMatch = line.reintegro !== null && line.reintegro !== undefined && line.reintegro === result.reintegro;
   if (matchesMain === 6 && reintegroMatch) {
     const specialPrize = findPrizeAmount(result.prizes, (name) => /especial/i.test(name) && /6/.test(name) && /reint|(?:\+\s*R\b)/i.test(name));
@@ -317,7 +319,9 @@ export const calculatePrimitivaLinePrize = ({ result, line, numbers }) => {
     ? (name) => /5 Aciertos.*(?:\+ C|Compl)|2ª\s*\(5\s*\+\s*(?:C\b|Compl)/i.test(name)
     : categoryMatchers[matchesMain];
   const baseAmount = matchesMain >= 3 ? findPrizeAmount(result.prizes, baseMatcher) : 0;
-  const reintegroAmount = reintegroMatch ? findPrizeAmount(result.prizes, (name) => /Reint(?:egro)?\.?/i.test(name)) : 0;
+  const reintegroAmount = reintegroMatch
+    ? findPrizeAmount(result.prizes, (name) => isOrdinaryReintegroCategory(name))
+    : 0;
   if (baseAmount === null || reintegroAmount === null) return null;
   return {
     prizeCents: baseAmount + reintegroAmount,

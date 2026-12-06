@@ -94,6 +94,22 @@ test('rechaza escrutinios oficiales truncados antes de aceptar el resultado', ()
   }], 'EUROMILLONES', '2026-12-04'), /categorías.*incompletas/i);
 });
 
+test('rechaza el escrutinio oficial si solo la categoría especial menciona reintegro', () => {
+  assert.throws(() => parseOfficialResultPayload([{
+    fecha_sorteo: '2026-12-05 21:00:00',
+    game_id: 'LAPR',
+    combinacion: '07 - 12 - 23 - 31 - 43 - 48 C(15) R(2)',
+    escrutinio: [
+      { tipo: 'Especial (6 + Reint.)', premio: '0' },
+      { tipo: '1ª (6 Aciertos)', premio: '1000000' },
+      { tipo: '2ª (5 Aciertos + C)', premio: '1000' },
+      { tipo: '3ª (5 Aciertos)', premio: '500' },
+      { tipo: '4ª (4 Aciertos)', premio: '80' },
+      { tipo: '5ª (3 Aciertos)', premio: '8' }
+    ]
+  }], 'PRIMITIVA', '2026-12-05'), /categorías.*incompletas/i);
+});
+
 test('rechaza un complementario SELAE que repite un número principal', () => {
   assert.throws(() => parseOfficialResultPayload([{
     fecha_sorteo: '2026-12-05 21:00:00',

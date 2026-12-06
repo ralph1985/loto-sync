@@ -89,6 +89,16 @@ test('normaliza el resultado y su tabla de premios', () => {
   assert.throws(() => normalizeApiResult({
     data: { ...payload.data, combination: [true, 2, 3, 4, 5, 6] }
   }, 'PRIMITIVA', '2026-08-22'), /combinación.*no válida/i);
+  assert.throws(() => normalizeApiResult({
+    data: {
+      ...payload.data,
+      prizes: payload.data.prizes
+        .filter((prize) => !/^reintegro/i.test(prize.categoryName))
+        .map((prize, index) => index === 0
+          ? { ...prize, categoryName: 'Especial (6 + Reint.)' }
+          : prize)
+    }
+  }, 'PRIMITIVA', '2026-08-22'), /escrutinio.*incompleto/i);
 });
 
 test('rechaza resultados primarios incompletos antes de aceptar el cálculo', () => {
@@ -293,7 +303,7 @@ test('calcula 3 aciertos mas reintegro con la tabla de Primitiva', () => {
   };
   const calculated = calculatePrimitivaLinePrize({
     result,
-    numbers: [1, 2, 3, 10, 11, 12],
+    numbers: [1, 2, 3, 7, 10, 11],
     line: { complement: 7, reintegro: 3 }
   });
   assert.deepEqual(calculated, {
@@ -303,6 +313,70 @@ test('calcula 3 aciertos mas reintegro con la tabla de Primitiva', () => {
     complementMatch: true,
     reintegroMatch: true
   });
+});
+
+test('no confunde el premio especial con el reintegro ordinario', () => {
+  const result = {
+    numbers: [1, 2, 3, 4, 5, 6],
+    complementario: 7,
+    reintegro: 3,
+    prizes: [
+      { categoryName: 'Especial (6 + Reint.)', prizeAmount: '900000000' },
+      { categoryName: '1ª (6)', prizeAmount: '312854173' },
+      { categoryName: '2ª (5+C)', prizeAmount: '1200' },
+      { categoryName: '3ª (5)', prizeAmount: '500' },
+      { categoryName: '4ª (4)', prizeAmount: '80' },
+      { categoryName: '5ª (3)', prizeAmount: '8' },
+      { categoryName: 'Reintegro', prizeAmount: '100' }
+    ]
+  };
+  assert.equal(calculatePrimitivaLinePrize({
+    result,
+    numbers: [10, 11, 12, 13, 14, 15],
+    line: { complement: null, reintegro: 3 }
+  }).prizeCents, 100);
+});
+
+test('calculateLinePrize no usa la categoría especial como reintegro ordinario', () => {
+  const result = {
+    reintegro: 5,
+    prizes: [
+      { categoryName: 'Especial (6 + Reint.)', prizeAmount: '900000000' },
+      { categoryName: 'Reintegro', prizeAmount: '100' }
+    ]
+  };
+  const verification = { isWinner: false, prizeCents: null };
+  assert.equal(calculateLinePrize({ verification, result, game: 'PRIMITIVA', line: { reintegro: 5 } }), 100);
+  assert.equal(calculateLinePrize({
+    verification,
+    result: { ...result, prizes: result.prizes.slice(0, 1) },
+    game: 'PRIMITIVA',
+    line: { reintegro: 5 }
+  }), null);
+});
+
+test('detecta 5 aciertos con complementario solo entre los seis números jugados', () => {
+  const result = {
+    numbers: [1, 2, 3, 4, 5, 6],
+    complementario: 7,
+    reintegro: 8,
+    prizes: [
+      { categoryName: '2ª (5+C)', prizeAmount: '1200' },
+      { categoryName: '3ª (5)', prizeAmount: '500' }
+    ]
+  };
+  const withComplement = calculatePrimitivaLinePrize({
+    result,
+    numbers: [1, 2, 3, 4, 5, 7],
+    line: { complement: null, reintegro: null }
+  });
+  const withoutComplement = calculatePrimitivaLinePrize({
+    result,
+    numbers: [1, 2, 3, 4, 5, 8],
+    line: { complement: 7, reintegro: null }
+  });
+  assert.equal(withComplement.prizeCents, 1200);
+  assert.equal(withoutComplement.prizeCents, 500);
 });
 
 test('usa la categoría especial cuando coinciden seis números y el reintegro', () => {
@@ -325,7 +399,7 @@ test('usa la categoría especial cuando coinciden seis números y el reintegro',
     prizeCents: 1212854173,
     category: '6 aciertos + reintegro',
     matchesMain: 6,
-    complementMatch: true,
+    complementMatch: false,
     reintegroMatch: true
   });
 });
@@ -343,15 +417,15 @@ test('interpreta las categorías abreviadas publicadas por SELAE para Primitiva'
       { categoryName: 'Reint.', prizeAmount: '100' }
     ]
   };
-  const calculate = (numbers, complement = null) => calculatePrimitivaLinePrize({
+  const calculate = (numbers) => calculatePrimitivaLinePrize({
     result,
     numbers,
-    line: { complement, reintegro: null }
+    line: { complement: 7, reintegro: null }
   });
 
-  assert.equal(calculate([1, 2, 3, 4, 5], 7).prizeCents, 1200);
-  assert.equal(calculate([1, 2, 3, 4, 5], 9).prizeCents, 500);
-  assert.equal(calculate([1, 2, 3, 4]).prizeCents, 80);
+  assert.equal(calculate([1, 2, 3, 4, 5, 7]).prizeCents, 1200);
+  assert.equal(calculate([1, 2, 3, 4, 5, 9]).prizeCents, 500);
+  assert.equal(calculate([1, 2, 3, 4, 10, 11]).prizeCents, 80);
   const resultWithShortComplementCategory = {
     ...result,
     prizes: result.prizes.map((prize, index) => index === 0
@@ -360,7 +434,7 @@ test('interpreta las categorías abreviadas publicadas por SELAE para Primitiva'
   };
   assert.equal(calculatePrimitivaLinePrize({
     result: resultWithShortComplementCategory,
-    numbers: [1, 2, 3, 4, 5],
+    numbers: [1, 2, 3, 4, 5, 7],
     line: { complement: 7, reintegro: null }
   }).prizeCents, 1200);
 });
